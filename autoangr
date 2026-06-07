@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+from angr import Project
+import angr
+from claripy import BVS
+import claripy
+from subprocess import check_output
+from argparse import ArgumentDefaultsHelpFormatter, ArgumentParser
+
+################################## CLASS DEFINITION ##################################
+
+
+class AngrWrapper:
+
+    def __init__(self, file_path, veritesting=False):
+        self.print_banner()
+        self.file_path = file_path
+        file_info = check_output(['file', file_path])
+
+        self.is_PIE = False
+        if b"shared object" in file_info:
+            self.is_PIE = True
+        print(f"[+] Position Independant Executable (PIE) : {self.is_PIE}")
+
+        self.project = Project(file_path, auto_load_libs=False)
+        
+        for symbol, procedure in [
+            ('strcmp', 'strcmp'),
+            ('strncmp', 'strncmp'),
+            ('strlen', 'strlen')
+        ]:
+            try:
+                self.project.hook_symbol(symbol, angr.SIM_PROCEDURES['libc'][procedure]())
+            except Exception:
+                pass
+
+        self.veritesting = veritesting
+
+    def print_banner(self):
+        banner = """
+ █████╗ ███╗   ██╗ ██████╗ ██████╗       ██╗    ██╗██████╗  █████╗ ██████╗ ██████╗ ███████╗██████╗
+██╔══██╗████╗  ██║██╔════╝ ██╔══██╗      ██║    ██║██╔══██╗██╔══██╗██╔══██╗██╔══██╗██╔════╝██╔══██╗
+███████║██╔██╗ ██║██║  ███╗██████╔╝█████╗██║ █╗ ██║██████╔╝███████║██████╔╝██████╔╝█████╗  ██████╔╝
+██╔══██║██║╚██╗██║██║   ██║██╔══██╗╚════╝██║███╗██║██╔══██╗██╔══██║██╔═══╝ ██╔═══╝ ██╔══╝  ██╔══██╗
+██║  ██║██║ ╚████║╚██████╔╝██║  ██║      ╚███╔███╔╝██║  ██║██║  ██║██║     ██║     ███████╗██║  ██║
+╚═╝  ╚═╝╚═╝  ╚═══╝ ╚═════╝ ╚═╝  ╚═╝       ╚══╝╚══╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝     ╚═╝     ╚══════╝╚═╝  ╚═╝
+############################ https://github.com/0xSoEasY/angr-wrapper #############################
+        """
+        print(banner)
+
+    ################################## HELPERS ##################################
+
+    def _progress(self, simgr):
+        print(f"\r    active: {len(simgr.active)} | deadended: {len(simgr.deadended)} | found: {len(simgr.found)}", end='', flush=True)
+        return simgr
+
+    def _print_no_solution(self, simgr):
+        if len(simgr.active) == 0 and len(simgr.deadended) > 0:
+            print("[-] No solution found — angr explored all paths, target is genuinely unreachable")
+            print(f"    ({len(simgr.deadended)} paths completed, none matched)")
+        elif len(simgr.active) > 0:
+            print("[-] No solution found — angr still has active states, likely path explosion or timeout")
+            print(f"    ({len(simgr.active)} states still active, {len(simgr.deadended)} completed)")
+        else:
+            print("[-] No solution found — unknown reason")
+            print("    Try a different argument length or reverse the binary manually")
+
+    def _make_state(self, args=None):
+        opts = {angr.options.SYMBOL_FILL_UNCONSTRAINED_MEMORY, angr.options.SYMBOL_FILL_UNCONSTRAINED_REGISTERS}
+        if args:
+            return self.project.factory.full_init_state(args=args, add_options=opts)
+        return self.project.factory.full_init_state(add_options=opts)
+
+    def _make_simgr(self, state):
+        return self.project.factory.simulation_manager(state, veritesting=self.veritesting)
+
+    def _explore_string(self, simgr, find_str, avoid_str=None):
+        find_fn = lambda s: find_str.encode() in s.posix.dumps(1)
+        avoid_fn = (lambda s: avoid_str.encode() in s.posix.dumps(1)) if avoid_str else None
+        simgr.explore(find=find_fn, avoid=avoid_fn, step_func=lambda sm: self._progress(sm))
+        print()
+
+    def _explore_addr(self, simgr, win, fail):
+        simgr.explore(find=win, avoid=fail, step_func=lambda sm: self._progress(sm))
+        print()
+
+    def _make_argv(self, length):
+        arg = [BVS(f'arg_{i}', 8) for i in range(length)]
+        arg_str = claripy.Concat(*arg)
+        return arg, arg_str
+
+    def _constrain_printable(self, state, arg):
+        for byte in arg:
+            state.solver.add(byte >= 0x20)
+            state.solver.add(byte <= 0x7e)
+
+    ################################## MENU ##################################
+
+    def menu(self):
+        choice = 0
+        while choice not in [1, 2, 3, 4, 5]:
+            print("\n[1]  Look for a string in output")
+            print("[2]  Look for a win address while avoiding a fail address")
+            print("[3]  Look for a string in output with a command-line argument")
+            print("[4]  Look for a win address while avoiding a fail address with a command-line argument")
+            print("[5]  Exit")
+
+            try:
+                choice = int(input("\nYour choice : "))
+            except:
+                print("Your choice must be a number")
+
+        if choice == 1:
+            string = input("--> String to look for in the output : ")
+            avoid = input("--> String to avoid in the output (hit ENTER to skip) : ") or None
+            self.process_string_output(string, avoid)
+
+        elif choice == 2:
+            try:
+                win = int(input("--> Win address in hex : "), 16)
+                fail = int(input("--> Fail address in hex : "), 16)
+            except:
+                print("[-] Bad address")
+                return
+            self.process_win_fail(win, fail)
+
+        elif choice == 3:
+            string = input("--> String to look for in the output : ")
+            avoid = input("--> String to avoid in the output (hit ENTER to skip) : ") or None
+            length_in = input("--> Length of the argument (hit ENTER to bruteforce) : ")
+            if length_in:
+                self.process_string_output_argv(string, int(length_in), avoid)
+            else:
+                min_len = int(input("--> Minimum length to try : "))
+                max_len = int(input("--> Maximum length to try : "))
+                self.process_string_output_argv_bruteforce(string, min_len, max_len, avoid)
+
+        elif choice == 4:
+            try:
+                win = int(input("--> Win address in hex : "), 16)
+                fail = int(input("--> Fail address in hex : "), 16)
+                bits = int(input("--> Size in bits of the argument vector (hit ENTER for default 8 bits) : ") or "8")
+                length = int(input("--> Length of the argument vector : "))
+            except:
+                print("[-] Bad address or vector initialisation value")
+                return
+            self.process_win_fail_argv(win, fail, bits, length)
+
+        elif choice == 5:
+            exit(0)
+
+    ################################## CORE METHODS ##################################
+
+    def process_string_output(self, string, avoid=None):
+        state = self._make_state()
+        simgr = self._make_simgr(state)
+        self._explore_string(simgr, string, avoid)
+        if simgr.found:
+            inp = simgr.found[0].posix.dumps(0).split(b'\x00')[0]
+            print(f"\n[+] Input to have '{string}' in output : {inp}")
+        else:
+            self._print_no_solution(simgr)
+
+    def process_string_output_argv(self, string, length, avoid=None):
+        arg, arg_str = self._make_argv(length)
+        state = self._make_state(args=[self.file_path, arg_str])
+        self._constrain_printable(state, arg)
+        simgr = self._make_simgr(state)
+        self._explore_string(simgr, string, avoid)
+        if simgr.found:
+            argv_1 = simgr.found[0].solver.eval(arg_str, cast_to=bytes).split(b'\x00')[0]
+            print(f"\n[+] argv[1] to have '{string}' in output : {argv_1}")
+        else:
+            self._print_no_solution(simgr)
+
+    def process_string_output_argv_bruteforce(self, string, min_len, max_len, avoid=None):
+        for length in range(min_len, max_len + 1):
+            print(f"\n[*] Trying length {length}...")
+            arg, arg_str = self._make_argv(length)
+            state = self._make_state(args=[self.file_path, arg_str])
+            self._constrain_printable(state, arg)
+            simgr = self._make_simgr(state)
+            self._explore_string(simgr, string, avoid)
+            if simgr.found:
+                argv_1 = simgr.found[0].solver.eval(arg_str, cast_to=bytes).split(b'\x00')[0]
+                print(f"\n[+] argv[1] to have '{string}' in output : {argv_1}")
+                return
+        print("[-] No solution found in given length range")
+
+    def process_win_fail(self, win, fail):
+        if self.is_PIE:
+            win += 0x400000
+            fail += 0x400000
+        state = self._make_state()
+        simgr = self._make_simgr(state)
+        self._explore_addr(simgr, win, fail)
+        if simgr.found:
+            inp = simgr.found[0].posix.dumps(0).split(b'\x00')[0]
+            print(f"\n[+] Input to find {hex(win)} while avoiding {hex(fail)} : {inp}")
+        else:
+            self._print_no_solution(simgr)
+
+    def process_win_fail_argv(self, win, fail, bits, length):
+        if self.is_PIE:
+            win += 0x400000
+            fail += 0x400000
+        arg = BVS('arg', bits * length)
+        state = self.project.factory.entry_state(
+            args=[self.file_path, arg],
+            add_options={angr.options.SYMBOL_FILL_UNCONSTRAINED_MEMORY, angr.options.SYMBOL_FILL_UNCONSTRAINED_REGISTERS}
+        )
+        for byte in arg.chop(8):
+            state.solver.add(byte != 0)
+        simgr = self._make_simgr(state)
+        self._explore_addr(simgr, win, fail)
+        if simgr.found:
+            s = simgr.found[0]
+            argv_1 = s.solver.eval(arg, cast_to=bytes).split(b'\x00')[0]
+            stdin = s.posix.dumps(0).split(b'\x00')[0]
+            print(f"\n[+] Inputs to find {hex(win)} while avoiding {hex(fail)} :")
+            print(f"\t- argv[1] = {argv_1}")
+            print(f"\t- stdin = {stdin}")
+        else:
+            self._print_no_solution(simgr)
+
+
+################################## ARGUMENTS ##################################
+
+parser = ArgumentParser(description="angr-wrapper is a little script to accelerate your fast angr process during CTF",
+                        formatter_class=ArgumentDefaultsHelpFormatter)
+parser.add_argument('-f', '--file', help="The path to the binary you're working on")
+parser.add_argument('-v', '--veritesting', action='store_true', help="Enable veritesting to reduce path explosion")
+args = parser.parse_args()
+
+################################## MAIN METHOD ##################################
+
+def main():
+    if args.file:
+        wrapper = AngrWrapper(args.file, veritesting=args.veritesting)
+        wrapper.menu()
+    else:
+        print()
+        parser.print_help()
+        print()
+
+
+if __name__ == '__main__':
+    main()
